@@ -312,7 +312,207 @@ function utcDay(value) {
   );
 }
 
-app.post("/bookings", async (req, res) => {
+// Shared validation for the rental checkout session. Prices always come from
+// the equipment record on the server, never from the browser.
+async function resolveBookingDraft(actor, body) {
+  const account = await findOwner(actor.email);
+  if (!account) return { status: 401, error: "Account not found." };
+  const role = String(account.role || "").toLowerCase();
+  if (role !== "customer") {
+    return { status: 403, error: "Only customer accounts can create bookings." };
+  }
+
+  const { equipmentId, startDate, endDate } = body || {};
+  if (!ObjectId.isValid(equipmentId)) {
+    return { status: 400, error: "Invalid equipment id." };
+  }
+
+  const equipment = await equipments.findOne({
+    _id: new ObjectId(equipmentId),
+  });
+  if (!equipment || String(equipment.status).toLowerCase() !== "approved") {
+    return {
+      status: 404,
+      error: "This equipment is not available for booking.",
+    };
+  }
+
+  const available = Number(equipment.quantity) || 0;
+  if (available < 1) {
+    return { status: 409, error: "This equipment is out of stock." };
+  }
+
+  const now = new Date();
+  const today = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate()
+  );
+  const startDay = startDate ? utcDay(startDate) : today;
+  const parsedEnd = endDate ? utcDay(endDate) : null;
+  if (startDay === null || (endDate && parsedEnd === null)) {
+    return { status: 400, error: "Choose valid rental dates." };
+  }
+  if (startDay < today) {
+    return { status: 400, error: "Start date cannot be in the past." };
+  }
+
+  const legacyDays = Number(body?.days);
+  const endDay =
+    parsedEnd ??
+    startDay +
+      (Number.isInteger(legacyDays) ? Math.max(0, legacyDays - 1) : 0) *
+        MS_PER_DAY;
+  const days = Math.round((endDay - startDay) / MS_PER_DAY) + 1;
+  const quantity = Number(body?.quantity ?? 1);
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    return { status: 400, error: "Choose a valid rental duration." };
+  }
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > available) {
+    return { status: 400, error: `Only ${available} unit(s) are available.` };
+  }
+
+  const contactNumber = String(body?.contactNumber || "").trim();
+  const deliveryAddress = String(body?.deliveryAddress || "").trim();
+  if (!contactNumber || !deliveryAddress) {
+    return { status: 400, error: "Add a contact number and delivery address." };
+  }
+
+  const price = Number(equipment.price) || 0;
+  const subtotal = price * days * quantity;
+  const serviceFee = Math.round(subtotal * 0.05);
+
+  return {
+    account,
+    equipment,
+    start: new Date(startDay),
+    end: new Date(endDay),
+    days,
+    quantity,
+    contactNumber,
+    deliveryAddress,
+    notes: String(body?.notes || "").trim(),
+    price,
+    subtotal,
+    serviceFee,
+    totalAmount: subtotal + serviceFee,
+  };
+}
+
+function metaText(value, max = 480) {
+  return String(value ?? "").slice(0, max);
+}
+
+async function stripeGetSession(secret, sessionId) {
+  const response = await fetch(
+    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}?expand[]=line_items`,
+    { headers: { Authorization: `Bearer ${secret}` } },
+  );
+  if (!response.ok) return null;
+  return response.json();
+}
+
+// Writes the booking + payment only for a paid Checkout Session. Called from
+// the success page and the webhook, and is safe to run more than once.
+async function fulfillBookingSession(session) {
+  if (session?.metadata?.kind !== "booking") {
+    return { status: 400, error: "Not a rental checkout session." };
+  }
+
+  const existing = await bookings.findOne({ stripeSessionId: session.id });
+  if (existing) return { booking: existing };
+
+  const meta = session.metadata || {};
+  if (!ObjectId.isValid(meta.equipmentId)) {
+    return { status: 400, error: "Invalid booking metadata." };
+  }
+
+  const equipment = await equipments.findOne({
+    _id: new ObjectId(meta.equipmentId),
+  });
+  if (!equipment) {
+    return { status: 404, error: "This equipment no longer exists." };
+  }
+
+  const quantity = Number(meta.quantity) || 0;
+  const available = Number(equipment.quantity) || 0;
+  if (quantity < 1 || quantity > available) {
+    return {
+      status: 409,
+      error: "Not enough stock is available to confirm this booking.",
+    };
+  }
+
+  const start = new Date(meta.startDate);
+  const end = new Date(meta.endDate);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return { status: 400, error: "Invalid booking dates." };
+  }
+
+  const days =
+    Number(meta.days) || Math.round((end - start) / MS_PER_DAY) + 1;
+  const now = new Date();
+  const totalAmount = Number(session.amount_total) / 100;
+
+  const booking = {
+    equipmentId: String(meta.equipmentId),
+    equipmentName: equipment.name,
+    equipmentImage: equipment.image || "",
+    category: equipment.category || "",
+    location: equipment.location || "",
+    ownerId: String(equipment.ownerId || ""),
+    ownerName: equipment.ownerName || "",
+    ownerEmail: equipment.ownerEmail || "",
+    customerId: meta.customerId || session.client_reference_id || "",
+    customerName: meta.customerName || meta.customerEmail,
+    customerEmail: meta.customerEmail,
+    startDate: start,
+    endDate: end,
+    days,
+    quantity,
+    contactNumber: meta.contactNumber || "",
+    deliveryAddress: meta.deliveryAddress || "",
+    notes: meta.notes || "",
+    price: Number(meta.price) || 0,
+    subtotal: Number(meta.subtotal) || 0,
+    serviceFee: Number(meta.serviceFee) || 0,
+    totalAmount,
+    paymentStatus: "paid",
+    // Payment is done; the owner still confirms the rental.
+    bookingStatus: "pending",
+    stripeSessionId: session.id,
+    stripePaymentIntentId:
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent?.id || "",
+    paidAt: now,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const result = await bookings.insertOne(booking);
+  await payments.insertOne({
+    sessionId: session.id,
+    stripeSessionId: session.id,
+    transactionId: booking.stripePaymentIntentId,
+    paymentIntentId: booking.stripePaymentIntentId,
+    bookingId: result.insertedId.toString(),
+    customerId: booking.customerId,
+    customerEmail: booking.customerEmail,
+    ownerId: booking.ownerId,
+    ownerEmail: booking.ownerEmail,
+    equipmentId: booking.equipmentId,
+    amount: booking.totalAmount,
+    currency: session.currency || "bdt",
+    plan: "booking",
+    status: "paid",
+    createdAt: now,
+  });
+
+  return { booking: await bookings.findOne({ _id: result.insertedId }) };
+}
+
+async function handleBookingConfirm(req, res) {
   try {
     const actor = actorFromHeaders(req);
     if (!actor.email) {
@@ -320,104 +520,133 @@ app.post("/bookings", async (req, res) => {
     }
     const account = await findOwner(actor.email);
     if (!account) return res.status(401).send({ error: "Account not found." });
-    const role = account.role || actor.role;
+    const role = String(account.role || "").toLowerCase();
     if (role !== "customer") {
       return res
         .status(403)
         .send({ error: "Only customer accounts can create bookings." });
     }
 
-    // Booking attributes come from the rent page. Identity/role are taken
-    // from the BetterAuth session forwarded by the Next.js route handler.
-    const { equipmentId, startDate, endDate } = req.body || {};
-    if (!ObjectId.isValid(equipmentId)) {
-      return res.status(400).send({ error: "Invalid equipment id." });
+    const secret = process.env.STRIPE_SECRET_KEY;
+    if (!secret) {
+      return res.status(503).send({ error: "Stripe is not configured yet." });
     }
 
-    const equipment = await equipments.findOne({
-      _id: new ObjectId(equipmentId),
-    });
-    if (!equipment || String(equipment.status).toLowerCase() !== "approved") {
-      return res
-        .status(404)
-        .send({ error: "This equipment is not available for booking." });
-    }
-
-    const available = Number(equipment.quantity) || 0;
-    if (available < 1) {
-      return res.status(409).send({ error: "This equipment is out of stock." });
-    }
-
-    const now = new Date();
-    const today = Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate()
-    );
-    const startDay = startDate ? utcDay(startDate) : today;
-    const parsedEnd = endDate ? utcDay(endDate) : null;
-    if (startDay === null || (endDate && parsedEnd === null)) {
-      return res.status(400).send({ error: "Choose valid rental dates." });
-    }
-    if (startDay < today) {
-      return res.status(400).send({ error: "Start date cannot be in the past." });
-    }
-
-    const legacyDays = Number(req.body?.days);
-    const endDay =
-      parsedEnd ??
-      startDay + (Number.isInteger(legacyDays) ? Math.max(0, legacyDays - 1) : 0) * MS_PER_DAY;
-    const days = Math.round((endDay - startDay) / MS_PER_DAY) + 1;
-    const quantity = Number(req.body?.quantity ?? 1);
-    if (!Number.isInteger(days) || days < 1 || days > 365) {
-      return res.status(400).send({ error: "Choose a valid rental duration." });
-    }
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > available) {
+    const sessionId = String(
+      req.body?.sessionId || req.body?.stripeSessionId || "",
+    ).trim();
+    if (!/^cs_[A-Za-z0-9_]+$/.test(sessionId)) {
       return res
         .status(400)
-        .send({ error: `Only ${available} unit(s) are available.` });
+        .send({ error: "A paid Stripe checkout session is required." });
     }
 
-    const start = new Date(startDay);
-    const end = new Date(endDay);
-    const price = Number(equipment.price) || 0;
-    const subtotal = price * days * quantity;
-    const serviceFee = Math.round(subtotal * 0.05);
+    const session = await stripeGetSession(secret, sessionId);
+    if (!session) {
+      return res.status(404).send({ error: "Checkout session not found." });
+    }
+    if (session.payment_status !== "paid") {
+      return res.status(409).send({ error: "Payment is not complete yet." });
+    }
+    if (
+      String(session.metadata?.customerEmail || "").toLowerCase() !==
+      account.email.toLowerCase()
+    ) {
+      return res
+        .status(403)
+        .send({ error: "This payment does not belong to your account." });
+    }
 
-    const result = await bookings.insertOne({
-      equipmentId: String(equipmentId),
-      equipmentName: equipment.name,
-      equipmentImage: equipment.image || "",
-      category: equipment.category || "",
-      location: equipment.location || "",
-      ownerId: String(equipment.ownerId || ""),
-      ownerName: equipment.ownerName || "",
-      ownerEmail: equipment.ownerEmail || "",
-      customerId: account?._id?.toString() || actor.id,
-      customerName: account?.name || actor.email,
-      customerEmail: account?.email || actor.email,
-      startDate: start,
-      endDate: end,
-      days,
-      quantity,
-      contactNumber: String(req.body?.contactNumber || "").trim(),
-      deliveryAddress: String(req.body?.deliveryAddress || "").trim(),
-      notes: String(req.body?.notes || "").trim(),
-      price,
-      subtotal,
-      serviceFee,
-      totalAmount: subtotal + serviceFee,
-      paymentStatus: "unpaid",
-      bookingStatus: "pending",
-      createdAt: now,
-      updatedAt: now,
-    });
+    const result = await fulfillBookingSession(session);
+    if (result.error) {
+      return res.status(result.status || 400).send({ error: result.error });
+    }
 
-    res.status(201).send({
-      ...toPublicBooking(await bookings.findOne({ _id: result.insertedId })),
-    });
+    res.status(201).send(toPublicBooking(result.booking));
   } catch {
-    res.status(500).send({ error: "Could not create the booking." });
+    res.status(500).send({ error: "Could not save the booking." });
+  }
+}
+
+// Bookings can no longer be created directly — only a paid session can.
+app.post("/bookings", handleBookingConfirm);
+app.post("/bookings/confirm", handleBookingConfirm);
+
+// Creates a Stripe Checkout session for the rental amount (price_data), so no
+// booking record exists until the payment is completed.
+app.post("/bookings/checkout", async (req, res) => {
+  try {
+    const actor = actorFromHeaders(req);
+    if (!actor.email) {
+      return res.status(401).send({ error: "Sign in required." });
+    }
+
+    const draft = await resolveBookingDraft(actor, req.body);
+    if (draft.error) {
+      return res.status(draft.status || 400).send({ error: draft.error });
+    }
+
+    const secret = process.env.STRIPE_SECRET_KEY;
+    if (!secret) {
+      return res.status(503).send({ error: "Stripe is not configured yet." });
+    }
+
+    const origin = process.env.CLIENT_URL || "http://localhost:3000";
+    const equipmentId = String(draft.equipment._id);
+    const body = new URLSearchParams({
+      mode: "payment",
+      "line_items[0][quantity]": "1",
+      "line_items[0][price_data][currency]": "bdt",
+      "line_items[0][price_data][unit_amount]": String(
+        Math.round(draft.totalAmount * 100),
+      ),
+      "line_items[0][price_data][product_data][name]": metaText(
+        `Rent ${draft.equipment.name}`,
+      ),
+      "line_items[0][price_data][product_data][description]": metaText(
+        `${draft.days} day(s) × ${draft.quantity} unit(s)`,
+      ),
+      customer_email: draft.account.email,
+      success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/equipment/${equipmentId}/rent`,
+      integration_identifier: "rentora_web_001",
+      "metadata[kind]": "booking",
+      "metadata[equipmentId]": equipmentId,
+      "metadata[ownerEmail]": metaText(draft.equipment.ownerEmail || ""),
+      "metadata[customerId]": metaText(actor.id || ""),
+      "metadata[customerName]": metaText(draft.account.name || ""),
+      "metadata[customerEmail]": metaText(draft.account.email || ""),
+      "metadata[startDate]": draft.start.toISOString(),
+      "metadata[endDate]": draft.end.toISOString(),
+      "metadata[days]": String(draft.days),
+      "metadata[quantity]": String(draft.quantity),
+      "metadata[contactNumber]": metaText(draft.contactNumber),
+      "metadata[deliveryAddress]": metaText(draft.deliveryAddress),
+      "metadata[notes]": metaText(draft.notes),
+      "metadata[price]": String(draft.price),
+      "metadata[subtotal]": String(draft.subtotal),
+      "metadata[serviceFee]": String(draft.serviceFee),
+      "metadata[totalAmount]": String(draft.totalAmount),
+    });
+
+    const response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+    const session = await response.json();
+    if (!response.ok) {
+      return res
+        .status(502)
+        .send({ error: session.error?.message || "Stripe checkout failed." });
+    }
+
+    res.send({ url: session.url, sessionId: session.id });
+  } catch {
+    res.status(500).send({ error: "Could not start checkout." });
   }
 });
 
@@ -426,7 +655,7 @@ app.get("/bookings", async (req, res) => {
     const actor = actorFromHeaders(req);
     const account = await findOwner(actor.email);
     if (!account) return res.status(401).send({ error: "Sign in required." });
-    const role = account.role || actor.role;
+    const role = String(account.role || "").toLowerCase();
     const email = account.email;
 
     const scope = String(req.query.scope || "");
@@ -454,7 +683,7 @@ app.patch("/bookings/:id/status", async (req, res) => {
     const actor = actorFromHeaders(req);
     const account = await findOwner(actor.email);
     if (!account) return res.status(401).send({ error: "Sign in required." });
-    const role = account.role || actor.role;
+    const role = String(account.role || "").toLowerCase();
     if (!["owner", "admin"].includes(role)) {
       return res.status(403).send({ error: "Owner or admin access required." });
     }
@@ -549,6 +778,143 @@ app.post("/payments/checkout", async (req, res) => {
   }
 });
 
+function paymentIntentIdOf(session) {
+  const intent = session?.payment_intent;
+  return typeof intent === "string" ? intent : intent?.id || "";
+}
+
+// Verifies a paid Checkout Session for the signed-in user, stores the payment,
+// creates the booking (if any) and upgrades the account for the Pro plan.
+app.post("/payments/checkout-verify", async (req, res) => {
+  try {
+    const actor = actorFromHeaders(req);
+    if (!actor.email) {
+      return res.status(401).send({ error: "Sign in required." });
+    }
+
+    const secret = process.env.STRIPE_SECRET_KEY;
+    if (!secret) {
+      return res.status(503).send({ error: "Stripe is not configured yet." });
+    }
+
+    const user = await users.findOne({ email: actor.email });
+    if (!user) return res.status(401).send({ error: "Account not found." });
+
+    const sessionId = String(req.body?.sessionId || "").trim();
+    if (!/^cs_[A-Za-z0-9_]+$/.test(sessionId)) {
+      return res.status(400).send({ error: "Invalid checkout session id." });
+    }
+
+    const session = await stripeGetSession(secret, sessionId);
+    if (!session) {
+      return res.status(404).send({ error: "Checkout session not found." });
+    }
+    if (session.payment_status !== "paid") {
+      return res.status(409).send({ error: "Payment is not complete yet." });
+    }
+
+    const sessionEmail = String(
+      session.customer_details?.email ||
+        session.customer_email ||
+        session.metadata?.customerEmail ||
+        "",
+    ).toLowerCase();
+    if (!sessionEmail || sessionEmail !== String(user.email).toLowerCase()) {
+      return res
+        .status(403)
+        .send({ error: "This checkout session is not for your account." });
+    }
+
+    const transactionId = paymentIntentIdOf(session);
+    // Sessions created before the plan metadata existed are still recognised by
+    // their Stripe price, so a past Pro payment can be verified retroactively.
+    const proPriceId =
+      process.env.STRIPE_PRO_PRICE_ID || "price_1UhYZS3vaGZaNfIXfnoiWxYl";
+    const isProPlan =
+      session.metadata?.plan === "pro" ||
+      session.metadata?.kind === "pro" ||
+      (session.metadata?.kind !== "booking" &&
+        (session.line_items?.data || []).some(
+          (item) => item?.price?.id === proPriceId,
+        ));
+
+    let booking = null;
+    if (session.metadata?.kind === "booking") {
+      const result = await fulfillBookingSession(session);
+      if (result.error) {
+        return res.status(result.status || 400).send({ error: result.error });
+      }
+      booking = result.booking;
+    }
+
+    const now = new Date();
+    const payment = {
+      sessionId: session.id,
+      stripeSessionId: session.id,
+      transactionId,
+      paymentIntentId: transactionId,
+      bookingId: booking ? booking._id.toString() : "",
+      customerId: String(user._id),
+      customerName: user.name || "",
+      customerEmail: user.email,
+      ownerId: booking?.ownerId || "",
+      ownerEmail: booking?.ownerEmail || "",
+      equipmentId: booking?.equipmentId || session.metadata?.equipmentId || "",
+      amount: Number(session.amount_total) / 100,
+      currency: session.currency || "bdt",
+      plan: isProPlan
+        ? "pro"
+        : session.metadata?.plan || session.metadata?.kind || "payment",
+      status: "paid",
+      createdAt: now,
+    };
+
+    const existingPayment = await payments.findOne({
+      stripeSessionId: session.id,
+    });
+    if (existingPayment) {
+      await payments.updateOne(
+        { _id: existingPayment._id },
+        { $set: { ...payment, createdAt: existingPayment.createdAt || now } },
+      );
+    } else {
+      await payments.insertOne(payment);
+    }
+
+    let premium = Boolean(user.isPremium);
+    if (isProPlan) {
+      await users.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            isPremium: true,
+            premiumPlan: "RentoraPro",
+            premiumSince: user.premiumSince || now,
+            updatedAt: now,
+          },
+        },
+      );
+      premium = true;
+    }
+
+    res.send({
+      sessionId: session.id,
+      transactionId,
+      paymentStatus: session.payment_status,
+      amount: Number(session.amount_total) / 100,
+      currency: session.currency || "bdt",
+      customerEmail: user.email,
+      customerName: user.name || "",
+      plan: payment.plan,
+      premium,
+      paidAt: now.toISOString(),
+      booking: booking ? toPublicBooking(booking) : null,
+    });
+  } catch {
+    res.status(500).send({ error: "Could not verify this payment." });
+  }
+});
+
 app.post("/payments/webhook", async (req, res) => {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
   if (!secret) return res.status(503).send({ error: "Webhook not configured." });
@@ -574,36 +940,44 @@ app.post("/payments/webhook", async (req, res) => {
   try {
     const event = JSON.parse(raw.toString());
     if (event.type === "checkout.session.completed") {
-      const bookingId = event.data?.object?.metadata?.bookingId;
-      if (ObjectId.isValid(bookingId)) {
-        const booking = await bookings.findOne({
-          _id: new ObjectId(bookingId),
-        });
-        if (booking && booking.paymentStatus !== "paid") {
-          const now = new Date();
-          await bookings.updateOne(
-            { _id: booking._id },
-            {
-              $set: {
-                paymentStatus: "paid",
-                bookingStatus: "confirmed",
-                updatedAt: now,
-              },
-            },
-          );
-          await payments.insertOne({
-            bookingId: booking._id.toString(),
-            customerId: booking.customerId,
-            customerEmail: booking.customerEmail,
-            ownerId: booking.ownerId,
-            ownerEmail: booking.ownerEmail,
-            equipmentId: booking.equipmentId,
-            amount: booking.totalAmount,
-            currency: "bdt",
-            stripeSessionId: event.data.object.id,
-            status: "paid",
-            createdAt: now,
+      const object = event.data?.object || {};
+      if (object.metadata?.kind === "booking") {
+        const result = await fulfillBookingSession(object);
+        if (result.error) {
+          return res.status(400).send({ error: result.error });
+        }
+      } else {
+        const bookingId = object.metadata?.bookingId;
+        if (ObjectId.isValid(bookingId)) {
+          const booking = await bookings.findOne({
+            _id: new ObjectId(bookingId),
           });
+          if (booking && booking.paymentStatus !== "paid") {
+            const now = new Date();
+            await bookings.updateOne(
+              { _id: booking._id },
+              {
+                $set: {
+                  paymentStatus: "paid",
+                  bookingStatus: "confirmed",
+                  updatedAt: now,
+                },
+              },
+            );
+            await payments.insertOne({
+              bookingId: booking._id.toString(),
+              customerId: booking.customerId,
+              customerEmail: booking.customerEmail,
+              ownerId: booking.ownerId,
+              ownerEmail: booking.ownerEmail,
+              equipmentId: booking.equipmentId,
+              amount: booking.totalAmount,
+              currency: "bdt",
+              stripeSessionId: object.id,
+              status: "paid",
+              createdAt: now,
+            });
+          }
         }
       }
     }
