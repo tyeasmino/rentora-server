@@ -34,6 +34,7 @@ const users = database.collection("user");
 const equipments = database.collection("equipment");
 const bookings = database.collection("booking");
 const payments = database.collection("payment");
+const favorites = database.collection("favorite");
 
 app.get("/", (req, res) => {
   res.send("Rentora server is running!");
@@ -85,16 +86,31 @@ function buildEquipmentQuery(searchParams, forcedStatus) {
     if (value && value !== "all") filter[key] = value;
   }
 
-  const priceChecks = [];
+  const exprChecks = [];
   const minPrice = Number(params.get("minPrice"));
   const maxPrice = Number(params.get("maxPrice"));
   if (params.get("minPrice") && Number.isFinite(minPrice)) {
-    priceChecks.push({ $gte: [numericPrice(), minPrice] });
+    exprChecks.push({ $gte: [numericPrice(), minPrice] });
   }
   if (params.get("maxPrice") && Number.isFinite(maxPrice)) {
-    priceChecks.push({ $lte: [numericPrice(), maxPrice] });
+    exprChecks.push({ $lte: [numericPrice(), maxPrice] });
   }
-  if (priceChecks.length) filter.$expr = { $and: priceChecks };
+  if (params.get("availability") === "available") {
+    exprChecks.push({
+      $gt: [
+        {
+          $convert: {
+            input: "$quantity",
+            to: "double",
+            onError: 0,
+            onNull: 0,
+          },
+        },
+        0,
+      ],
+    });
+  }
+  if (exprChecks.length) filter.$expr = { $and: exprChecks };
 
   const sortValue = params.get("sort");
   let sort = { createdAt: -1 };
@@ -102,19 +118,25 @@ function buildEquipmentQuery(searchParams, forcedStatus) {
   if (sortValue === "price-high") sort = { _numericPrice: -1 };
   if (sortValue === "name") sort = { name: 1 };
 
-  return { filter, sort };
+  const rawLimit = params.get("limit");
+  const requestedLimit = rawLimit === null ? NaN : Number(rawLimit);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 24)
+    : 0;
+
+  return { filter, sort, limit };
 }
 
 async function findEquipments(searchParams, { forcedStatus, baseFilter } = {}) {
-  const { filter, sort } = buildEquipmentQuery(searchParams, forcedStatus);
-  return equipments
-    .aggregate([
-      { $match: { ...(baseFilter || {}), ...filter } },
-      { $addFields: { _numericPrice: numericPrice() } },
-      { $sort: sort },
-      { $project: { _numericPrice: 0 } },
-    ])
-    .toArray();
+  const { filter, sort, limit } = buildEquipmentQuery(searchParams, forcedStatus);
+  const pipeline = [
+    { $match: { ...(baseFilter || {}), ...filter } },
+    { $addFields: { _numericPrice: numericPrice() } },
+    { $sort: sort },
+    { $project: { _numericPrice: 0 } },
+  ];
+  if (limit) pipeline.push({ $limit: limit });
+  return equipments.aggregate(pipeline).toArray();
 }
 
 // Public: everyone sees all owners' approved listings.
@@ -126,6 +148,42 @@ app.get("/equipments", async (req, res) => {
     res.send(result);
   } catch {
     res.status(500).send({ error: "Could not load equipment." });
+  }
+});
+
+app.get("/equipments/:id/availability", async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ error: "Invalid equipment id." });
+    }
+    const equipment = await equipments.findOne({
+      _id: new ObjectId(req.params.id),
+    });
+    if (!equipment || String(equipment.status).toLowerCase() !== "approved") {
+      return res.status(404).send({ error: "Equipment not found." });
+    }
+
+    const now = new Date();
+    const today = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate()
+    );
+    const start = req.query.startDate ? utcDay(req.query.startDate) : today;
+    const end = req.query.endDate ? utcDay(req.query.endDate) : start;
+    if (start === null || end === null || end < start) {
+      return res.status(400).send({ error: "Choose valid rental dates." });
+    }
+
+    const total = Number(equipment.quantity) || 0;
+    const reserved = await reservedForRange(
+      req.params.id,
+      new Date(start),
+      new Date(end)
+    );
+    res.send({ total, reserved, available: Math.max(0, total - reserved) });
+  } catch {
+    res.status(500).send({ error: "Could not check availability." });
   }
 });
 
@@ -171,6 +229,42 @@ app.get("/my-equipments", async (req, res) => {
     res.send(result);
   } catch {
     res.status(500).send({ error: "Could not load equipment." });
+  }
+});
+
+// Admin: every listing in the database, regardless of owner or status.
+// Identity comes from the session-protected Next.js route handler, never from
+// browser query params.
+app.get("/admin/equipments", async (req, res) => {
+  try {
+    const actor = actorFromHeaders(req);
+    const account = await findOwner(actor.email);
+    if (!account) return res.status(401).send({ error: "Sign in required." });
+    if (String(account.role || "").toLowerCase() !== "admin") {
+      return res.status(403).send({ error: "Admin access required." });
+    }
+
+    const result = await findEquipments(new URLSearchParams(req.query));
+    res.send(result);
+  } catch {
+    res.status(500).send({ error: "Could not load equipment." });
+  }
+});
+
+// Lightweight total used by the admin sidebar badge.
+app.get("/admin/equipments/count", async (req, res) => {
+  try {
+    const actor = actorFromHeaders(req);
+    const account = await findOwner(actor.email);
+    if (!account) return res.status(401).send({ error: "Sign in required." });
+    if (String(account.role || "").toLowerCase() !== "admin") {
+      return res.status(403).send({ error: "Admin access required." });
+    }
+
+    const total = await equipments.countDocuments({});
+    res.send({ total });
+  } catch {
+    res.status(500).send({ error: "Could not count equipment." });
   }
 });
 
@@ -269,10 +363,163 @@ app.put("/equipments/:id", async (req, res) => {
 });
 
 app.delete("/equipments/:id", async (req, res) => {
-  const id = req.params.id;
-  const query = { _id: new ObjectId(id) };
-  const result = await equipments.deleteOne(query);
-  res.send(result);
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).send({ error: "Invalid equipment id." });
+    }
+
+    const owner = await findOwner(req.body?.ownerEmail);
+    if (!owner) {
+      return res.status(401).send({ error: "Sign in required." });
+    }
+
+    const id = new ObjectId(req.params.id);
+    const existing = await equipments.findOne({ _id: id });
+    if (!existing) return res.status(404).send({ error: "Equipment not found." });
+
+    const isAdmin = req.body?.actorRole === "admin";
+    if (String(existing.ownerEmail).toLowerCase() !== owner.email && !isAdmin) {
+      return res
+        .status(403)
+        .send({ error: "You can only delete your own equipment." });
+    }
+
+    const result = await equipments.deleteOne({ _id: id });
+    // Keep the favorite collection free of dangling equipment references.
+    await favorites.deleteMany({ equipmentId: String(id) });
+    res.send(result);
+  } catch {
+    res.status(500).send({ error: "Could not delete equipment." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Favorites — customer-only, stored in MongoDB. Identity always comes from the
+// session headers forwarded by the Next.js route handler.
+// ---------------------------------------------------------------------------
+
+async function requireCustomer(req, res) {
+  const actor = actorFromHeaders(req);
+  if (!actor.email) {
+    res.status(401).send({ error: "Sign in required." });
+    return null;
+  }
+  const account = await findOwner(actor.email);
+  if (!account) {
+    res.status(401).send({ error: "Account not found." });
+    return null;
+  }
+  if (String(account.role || "").toLowerCase() !== "customer") {
+    res.status(403).send({ error: "Customer access required." });
+    return null;
+  }
+  return account;
+}
+
+// Customer's saved equipment, newest first. Only approved listings are
+// returned so every saved item links to a page that can be opened.
+app.get("/favorites", async (req, res) => {
+  try {
+    const account = await requireCustomer(req, res);
+    if (!account) return;
+
+    const rows = await favorites
+      .find({ customerEmail: account.email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const ids = [...new Set(rows.map((row) => String(row.equipmentId)))]
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+    if (!ids.length) return res.send([]);
+
+    const items = await equipments
+      .find({ _id: { $in: ids }, status: "approved" })
+      .toArray();
+    const byId = new Map(items.map((item) => [item._id.toString(), item]));
+
+    res.send(
+      rows
+        .map((row) => byId.get(String(row.equipmentId)))
+        .filter(Boolean)
+    );
+  } catch {
+    res.status(500).send({ error: "Could not load favorites." });
+  }
+});
+
+// Lightweight ids for the heart buttons on the public catalog/detail pages.
+app.get("/favorites/ids", async (req, res) => {
+  try {
+    const account = await requireCustomer(req, res);
+    if (!account) return;
+
+    const rows = await favorites
+      .find(
+        { customerEmail: account.email },
+        { projection: { equipmentId: 1 } }
+      )
+      .toArray();
+    res.send({ ids: rows.map((row) => String(row.equipmentId)) });
+  } catch {
+    res.status(500).send({ error: "Could not load favorites." });
+  }
+});
+
+app.post("/favorites", async (req, res) => {
+  try {
+    const account = await requireCustomer(req, res);
+    if (!account) return;
+
+    const equipmentId = String(req.body?.equipmentId || "").trim();
+    if (!ObjectId.isValid(equipmentId)) {
+      return res.status(400).send({ error: "Invalid equipment id." });
+    }
+
+    const equipment = await equipments.findOne({
+      _id: new ObjectId(equipmentId),
+    });
+    if (!equipment || String(equipment.status).toLowerCase() !== "approved") {
+      return res.status(404).send({ error: "Equipment not found." });
+    }
+
+    await favorites.updateOne(
+      { customerEmail: account.email, equipmentId },
+      {
+        $setOnInsert: {
+          userId: account._id.toString(),
+          customerEmail: account.email,
+          equipmentId,
+          createdAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    res.status(201).send({ favorited: true, equipmentId });
+  } catch {
+    res.status(500).send({ error: "Could not save this favorite." });
+  }
+});
+
+app.delete("/favorites/:equipmentId", async (req, res) => {
+  try {
+    const account = await requireCustomer(req, res);
+    if (!account) return;
+
+    const equipmentId = String(req.params.equipmentId || "").trim();
+    if (!ObjectId.isValid(equipmentId)) {
+      return res.status(400).send({ error: "Invalid equipment id." });
+    }
+
+    await favorites.deleteOne({
+      customerEmail: account.email,
+      equipmentId,
+    });
+    res.send({ favorited: false, equipmentId });
+  } catch {
+    res.status(500).send({ error: "Could not remove this favorite." });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -312,6 +559,28 @@ function utcDay(value) {
   );
 }
 
+// A paid, not-yet-finished booking reserves its units for the whole date range.
+// Cancelled/completed bookings are ignored, so their units are released.
+function rangeOverlaps(booking, start, end) {
+  const bookingStart = new Date(booking.startDate).getTime();
+  const bookingEnd = new Date(booking.endDate).getTime();
+  if (Number.isNaN(bookingStart) || Number.isNaN(bookingEnd)) return false;
+  return bookingStart <= end && bookingEnd >= start;
+}
+
+async function reservedForRange(equipmentId, start, end) {
+  const rows = await bookings
+    .find({
+      equipmentId: String(equipmentId),
+      paymentStatus: "paid",
+      bookingStatus: { $in: ["pending", "confirmed"] },
+    })
+    .toArray();
+  return rows
+    .filter((booking) => rangeOverlaps(booking, start, end))
+    .reduce((sum, booking) => sum + (Number(booking.quantity) || 0), 0);
+}
+
 // Shared validation for the rental checkout session. Prices always come from
 // the equipment record on the server, never from the browser.
 async function resolveBookingDraft(actor, body) {
@@ -337,11 +606,6 @@ async function resolveBookingDraft(actor, body) {
     };
   }
 
-  const available = Number(equipment.quantity) || 0;
-  if (available < 1) {
-    return { status: 409, error: "This equipment is out of stock." };
-  }
-
   const now = new Date();
   const today = Date.UTC(
     now.getUTCFullYear(),
@@ -363,10 +627,24 @@ async function resolveBookingDraft(actor, body) {
     startDay +
       (Number.isInteger(legacyDays) ? Math.max(0, legacyDays - 1) : 0) *
         MS_PER_DAY;
+  if (endDay < startDay) {
+    return { status: 400, error: "End date cannot be before the start date." };
+  }
   const days = Math.round((endDay - startDay) / MS_PER_DAY) + 1;
   const quantity = Number(body?.quantity ?? 1);
   if (!Number.isInteger(days) || days < 1 || days > 365) {
     return { status: 400, error: "Choose a valid rental duration." };
+  }
+
+  const total = Number(equipment.quantity) || 0;
+  const reserved = await reservedForRange(
+    equipmentId,
+    new Date(startDay),
+    new Date(endDay),
+  );
+  const available = Math.max(0, total - reserved);
+  if (available < 1) {
+    return { status: 409, error: "No units are available for these dates." };
   }
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > available) {
     return { status: 400, error: `Only ${available} unit(s) are available.` };
@@ -434,19 +712,21 @@ async function fulfillBookingSession(session) {
     return { status: 404, error: "This equipment no longer exists." };
   }
 
-  const quantity = Number(meta.quantity) || 0;
-  const available = Number(equipment.quantity) || 0;
-  if (quantity < 1 || quantity > available) {
-    return {
-      status: 409,
-      error: "Not enough stock is available to confirm this booking.",
-    };
-  }
-
   const start = new Date(meta.startDate);
   const end = new Date(meta.endDate);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
     return { status: 400, error: "Invalid booking dates." };
+  }
+
+  const quantity = Number(meta.quantity) || 0;
+  const total = Number(equipment.quantity) || 0;
+  const reserved = await reservedForRange(meta.equipmentId, start, end);
+  const available = Math.max(0, total - reserved);
+  if (quantity < 1 || quantity > available) {
+    return {
+      status: 409,
+      error: `Only ${available} unit(s) are available for these dates.`,
+    };
   }
 
   const days =
