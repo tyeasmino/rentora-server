@@ -95,21 +95,6 @@ function buildEquipmentQuery(searchParams, forcedStatus) {
   if (params.get("maxPrice") && Number.isFinite(maxPrice)) {
     exprChecks.push({ $lte: [numericPrice(), maxPrice] });
   }
-  if (params.get("availability") === "available") {
-    exprChecks.push({
-      $gt: [
-        {
-          $convert: {
-            input: "$quantity",
-            to: "double",
-            onError: 0,
-            onNull: 0,
-          },
-        },
-        0,
-      ],
-    });
-  }
   if (exprChecks.length) filter.$expr = { $and: exprChecks };
 
   const sortValue = params.get("sort");
@@ -142,10 +127,19 @@ async function findEquipments(searchParams, { forcedStatus, baseFilter } = {}) {
 // Public: everyone sees all owners' approved listings.
 app.get("/equipments", async (req, res) => {
   try {
-    const result = await findEquipments(new URLSearchParams(req.query), {
+    const params = new URLSearchParams(req.query);
+    const wantsAvailable = params.get("availability") === "available";
+    if (wantsAvailable) params.delete("availability");
+
+    const result = await findEquipments(params, {
       forcedStatus: "approved",
     });
-    res.send(result);
+    const withAvailability = await attachCurrentAvailability(result);
+    const filtered = wantsAvailable
+      ? withAvailability.filter((item) => (item.availableQuantity ?? 0) > 0)
+      : withAvailability;
+
+    res.send(filtered);
   } catch {
     res.status(500).send({ error: "Could not load equipment." });
   }
@@ -200,7 +194,8 @@ app.get("/equipments/:id", async (req, res) => {
       return res.status(404).send({ error: "Equipment not found." });
     }
 
-    res.send(result);
+    const [withAvailability] = await attachCurrentAvailability([result]);
+    res.send(withAvailability || result);
   } catch {
     res.status(500).send({ error: "Could not load equipment." });
   }
@@ -579,6 +574,45 @@ async function reservedForRange(equipmentId, start, end) {
   return rows
     .filter((booking) => rangeOverlaps(booking, start, end))
     .reduce((sum, booking) => sum + (Number(booking.quantity) || 0), 0);
+}
+
+function todayUtcRange() {
+  const now = new Date();
+  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return { start: new Date(start), end: new Date(start) };
+}
+
+async function attachCurrentAvailability(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+
+  const ids = items.map((item) => String(item._id ?? item.id ?? ""));
+  const { start, end } = todayUtcRange();
+  const rows = await bookings
+    .find({
+      equipmentId: { $in: ids },
+      paymentStatus: "paid",
+      bookingStatus: { $in: ["pending", "confirmed"] },
+    })
+    .project({ equipmentId: 1, quantity: 1, startDate: 1, endDate: 1 })
+    .toArray();
+
+  const reservedById = new Map();
+  for (const booking of rows) {
+    if (!rangeOverlaps(booking, start, end)) continue;
+    const key = String(booking.equipmentId);
+    reservedById.set(
+      key,
+      (reservedById.get(key) || 0) + (Number(booking.quantity) || 0),
+    );
+  }
+
+  return items.map((item) => {
+    const id = String(item._id ?? item.id ?? "");
+    const total = Math.max(0, Number(item.quantity) || 0);
+    const reserved = reservedById.get(id) || 0;
+    const availableQuantity = Math.max(0, total - reserved);
+    return { ...item, reservedQuantity: reserved, availableQuantity };
+  });
 }
 
 // Shared validation for the rental checkout session. Prices always come from
