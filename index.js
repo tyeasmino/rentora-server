@@ -1354,8 +1354,8 @@ app.post("/payments/webhook", async (req, res) => {
 // On Vercel the exported app is invoked by @vercel/node. Locally we still
 // start a listener so `npm start` behaves as before.
 if (process.env.VERCEL !== "1") {
-  app.listen(PORT, () => {
-    console.log(`Server is running at ${PORT}`);
+  app.listen(port, () => {
+    console.log(`Server is running at ${port}`);
   });
 }
 
