@@ -948,7 +948,16 @@ app.post(
         return res.status(503).send({ error: "Stripe is not configured yet." });
       }
 
-      const origin = process.env.CLIENT_URL || "http://localhost:3000";
+      const rawOrigin = (
+        process.env.CLIENT_URL ||
+        req.get("origin") ||
+        "http://localhost:3000"
+      )
+        .trim()
+        .replace(/\/+$/, "");
+      const origin = /^https?:\/\//i.test(rawOrigin)
+        ? rawOrigin
+        : `https://${rawOrigin}`;
       const equipmentId = String(draft.equipment._id);
       const body = new URLSearchParams({
         mode: "payment",
@@ -1105,7 +1114,16 @@ app.post(
         return res.status(403).send({ error: "This booking is not yours." });
       }
 
-      const origin = process.env.CLIENT_URL || "http://localhost:3000";
+      const rawOrigin = (
+        process.env.CLIENT_URL ||
+        req.get("origin") ||
+        "http://localhost:3000"
+      )
+        .trim()
+        .replace(/\/+$/, "");
+      const origin = /^https?:\/\//i.test(rawOrigin)
+        ? rawOrigin
+        : `https://${rawOrigin}`;
       const body = new URLSearchParams({
         mode: "payment",
         "line_items[0][quantity]": "1",
