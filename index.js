@@ -9,8 +9,21 @@ const port = process.env.PORT || 5000;
 
 // middleware — webhook needs the raw body for signature verification
 app.use("/payments/webhook", express.raw({ type: "application/json" }));
+const allowedOrigins = (
+  process.env.CORS_ORIGINS ||
+  "http://localhost:3000,http://127.0.0.1:3000,https://rentora-teal-five.vercel.app"
+)
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+  }),
+);
 app.use(express.json());
-app.use(cors());
 
 const client = new MongoClient(
   `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@cluster0.i2uahmj.mongodb.net/`,
@@ -1338,6 +1351,12 @@ app.post("/payments/webhook", async (req, res) => {
   }
 });
 
-app.listen(port, () => {
-  console.log(`Example app listening on port ${port}`);
-});
+// On Vercel the exported app is invoked by @vercel/node. Locally we still
+// start a listener so `npm start` behaves as before.
+if (process.env.VERCEL !== "1") {
+  app.listen(PORT, () => {
+    console.log(`Server is running at ${PORT}`);
+  });
+}
+
+export default app;
