@@ -17,6 +17,26 @@ const allowedOrigins = (
   .map((origin) => origin.trim())
   .filter(Boolean);
 
+function resolveClientOrigin(req) {
+  const isValid = (value) =>
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(value) ||
+    /^https?:\/\/[^\s/]+\.[^\s/]+/i.test(value);
+
+  const configured = String(process.env.CLIENT_URL || "").trim().replace(/\/+$/, "");
+  if (isValid(configured)) return configured;
+
+  const originHeader = String(req?.get?.("origin") || "").trim().replace(/\/+$/, "");
+  if (isValid(originHeader)) return originHeader;
+
+  const origins = allowedOrigins
+    .map((value) => String(value || "").trim().replace(/\/+$/, ""))
+    .filter(isValid);
+  const preferred =
+    origins.find((value) => !/localhost|127\.0\.0\.1/i.test(value)) || origins[0];
+
+  return preferred || "http://localhost:3000";
+}
+
 app.use(
   cors({
     origin: allowedOrigins,
@@ -948,16 +968,7 @@ app.post(
         return res.status(503).send({ error: "Stripe is not configured yet." });
       }
 
-      const rawOrigin = (
-        process.env.CLIENT_URL ||
-        req.get("origin") ||
-        "http://localhost:3000"
-      )
-        .trim()
-        .replace(/\/+$/, "");
-      const origin = /^https?:\/\//i.test(rawOrigin)
-        ? rawOrigin
-        : `https://${rawOrigin}`;
+      const origin = resolveClientOrigin(req);
       const equipmentId = String(draft.equipment._id);
       const body = new URLSearchParams({
         mode: "payment",
@@ -1114,16 +1125,7 @@ app.post(
         return res.status(403).send({ error: "This booking is not yours." });
       }
 
-      const rawOrigin = (
-        process.env.CLIENT_URL ||
-        req.get("origin") ||
-        "http://localhost:3000"
-      )
-        .trim()
-        .replace(/\/+$/, "");
-      const origin = /^https?:\/\//i.test(rawOrigin)
-        ? rawOrigin
-        : `https://${rawOrigin}`;
+      const origin = resolveClientOrigin(req);
       const body = new URLSearchParams({
         mode: "payment",
         "line_items[0][quantity]": "1",
