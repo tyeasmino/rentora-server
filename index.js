@@ -1,8 +1,8 @@
 import cors from "cors";
-import { createHmac, timingSafeEqual } from "node:crypto";
 import "dotenv/config";
 import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -35,12 +35,100 @@ const equipments = database.collection("equipment");
 const bookings = database.collection("booking");
 const payments = database.collection("payment");
 const favorites = database.collection("favorite");
+const sessions = database.collection("session");
+
+// ---------------------------------------------------------------------------
+// Auth middleware
+//
+// The Next.js server forwards the Better Auth session token as
+// `Authorization: Bearer <token>`. verifyToken checks that the header exists,
+// loads the matching session from MongoDB and attaches the real database user
+// to `req.user`. Identity and role never come from browser-supplied headers.
+//
+// Role middlewares must always run AFTER verifyToken:
+//   app.get("/route", verifyToken, verifyOwner, handler)
+// ---------------------------------------------------------------------------
+
+function getBearerToken(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return "";
+
+  const [scheme, token] = String(authHeader).trim().split(/\s+/);
+  if (String(scheme).toLowerCase() !== "bearer") return "";
+  return token || "";
+}
+
+async function verifyToken(req, res, next) {
+  try {
+    const token = getBearerToken(req);
+    if (!token) {
+      return res
+        .status(401)
+        .send({ error: "Unauthorized: access token is required." });
+    }
+
+    const session = await sessions.findOne({ token });
+    if (!session) {
+      return res.status(401).send({ error: "Unauthorized: invalid token." });
+    }
+
+    if (
+      session.expiresAt &&
+      new Date(session.expiresAt).getTime() <= Date.now()
+    ) {
+      return res.status(401).send({ error: "Unauthorized: session expired." });
+    }
+
+    let user = await users.findOne({ _id: session.userId });
+    if (!user && ObjectId.isValid(session.userId)) {
+      user = await users.findOne({ _id: new ObjectId(session.userId) });
+    }
+    if (!user) {
+      return res
+        .status(401)
+        .send({ error: "Unauthorized: account not found." });
+    }
+
+    req.user = {
+      id: String(user._id),
+      email: String(user.email || "").toLowerCase(),
+      name: user.name || user.email || "",
+      role: String(user.role || "customer").toLowerCase(),
+    };
+
+    next();
+  } catch {
+    res.status(500).send({ error: "Could not verify access token." });
+  }
+}
+
+function verifyRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).send({ error: "Unauthorized." });
+    }
+    if (!roles.includes(req.user.role)) {
+      return res
+        .status(403)
+        .send({ error: `${roles.join(" or ")} access required.` });
+    }
+    next();
+  };
+}
+
+const verifyCustomer = verifyRole("customer");
+const verifyOwner = verifyRole("owner");
+const verifyAdmin = verifyRole("admin");
+// Some management routes are shared by owners and admins (for example, admin
+// moderation of an owner's listing).
+const verifyOwnerOrAdmin = verifyRole("owner", "admin");
 
 app.get("/", (req, res) => {
   res.send("Rentora server is running!");
 });
 
-app.get("/users", async (req, res) => {
+// Admin-only: full user directory.
+app.get("/users", verifyToken, verifyAdmin, async (req, res) => {
   const cursor = users.find({});
   const result = await cursor.toArray();
   res.send(result);
@@ -113,7 +201,10 @@ function buildEquipmentQuery(searchParams, forcedStatus) {
 }
 
 async function findEquipments(searchParams, { forcedStatus, baseFilter } = {}) {
-  const { filter, sort, limit } = buildEquipmentQuery(searchParams, forcedStatus);
+  const { filter, sort, limit } = buildEquipmentQuery(
+    searchParams,
+    forcedStatus,
+  );
   const pipeline = [
     { $match: { ...(baseFilter || {}), ...filter } },
     { $addFields: { _numericPrice: numericPrice() } },
@@ -161,7 +252,7 @@ app.get("/equipments/:id/availability", async (req, res) => {
     const today = Date.UTC(
       now.getUTCFullYear(),
       now.getUTCMonth(),
-      now.getUTCDate()
+      now.getUTCDate(),
     );
     const start = req.query.startDate ? utcDay(req.query.startDate) : today;
     const end = req.query.endDate ? utcDay(req.query.endDate) : start;
@@ -173,7 +264,7 @@ app.get("/equipments/:id/availability", async (req, res) => {
     const reserved = await reservedForRange(
       req.params.id,
       new Date(start),
-      new Date(end)
+      new Date(end),
     );
     res.send({ total, reserved, available: Math.max(0, total - reserved) });
   } catch {
@@ -201,25 +292,13 @@ app.get("/equipments/:id", async (req, res) => {
   }
 });
 
-// All listings owned by one real account, including pending and rejected ones.
-// The owner email comes from the session-protected Next.js route handler.
-app.get("/my-equipments", async (req, res) => {
-  const ownerEmail =
-    typeof req.query.ownerEmail === "string" ? req.query.ownerEmail.trim() : "";
-  if (!ownerEmail) {
-    return res.status(400).send({ error: "ownerEmail is required." });
-  }
-
+// All listings owned by the signed-in owner, including pending and rejected
+// ones. The owner identity is read from verifyToken, so a customer can never
+// request another owner's rows by changing a query parameter.
+app.get("/my-equipments", verifyToken, verifyOwner, async (req, res) => {
   try {
-    const owner = await findOwner(ownerEmail);
-    if (!owner) {
-      return res
-        .status(401)
-        .send({ error: "A logged-in account is required." });
-    }
-
     const result = await findEquipments(new URLSearchParams(req.query), {
-      baseFilter: { ownerEmail: owner.email },
+      baseFilter: { ownerEmail: req.user.email },
     });
     res.send(result);
   } catch {
@@ -228,17 +307,8 @@ app.get("/my-equipments", async (req, res) => {
 });
 
 // Admin: every listing in the database, regardless of owner or status.
-// Identity comes from the session-protected Next.js route handler, never from
-// browser query params.
-app.get("/admin/equipments", async (req, res) => {
+app.get("/admin/equipments", verifyToken, verifyAdmin, async (req, res) => {
   try {
-    const actor = actorFromHeaders(req);
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Sign in required." });
-    if (String(account.role || "").toLowerCase() !== "admin") {
-      return res.status(403).send({ error: "Admin access required." });
-    }
-
     const result = await findEquipments(new URLSearchParams(req.query));
     res.send(result);
   } catch {
@@ -247,21 +317,19 @@ app.get("/admin/equipments", async (req, res) => {
 });
 
 // Lightweight total used by the admin sidebar badge.
-app.get("/admin/equipments/count", async (req, res) => {
-  try {
-    const actor = actorFromHeaders(req);
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Sign in required." });
-    if (String(account.role || "").toLowerCase() !== "admin") {
-      return res.status(403).send({ error: "Admin access required." });
+app.get(
+  "/admin/equipments/count",
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const total = await equipments.countDocuments({});
+      res.send({ total });
+    } catch {
+      res.status(500).send({ error: "Could not count equipment." });
     }
-
-    const total = await equipments.countDocuments({});
-    res.send({ total });
-  } catch {
-    res.status(500).send({ error: "Could not count equipment." });
-  }
-});
+  },
+);
 
 // Only these fields may be changed by an owner. Owner identity and moderation
 // status are always resolved on the server from the logged-in user.
@@ -280,22 +348,11 @@ const editableFields = [
   "terms",
 ];
 
-async function findOwner(email) {
-  if (!email) return null;
-  return users.findOne(
-    { email },
-    { projection: { name: 1, email: 1, role: 1 } },
-  );
-}
-
-app.post("/equipments", async (req, res) => {
+// Owners create listings. The owner identity comes from the verified token,
+// so a customer can never create equipment.
+app.post("/equipments", verifyToken, verifyOwner, async (req, res) => {
   try {
-    const owner = await findOwner(req.body?.ownerEmail);
-    if (!owner || !["owner", "admin"].includes(owner.role)) {
-      return res
-        .status(401)
-        .send({ error: "A logged-in owner account is required." });
-    }
+    const owner = req.user;
 
     const now = new Date();
     const equipment = {};
@@ -317,106 +374,95 @@ app.post("/equipments", async (req, res) => {
   }
 });
 
-app.put("/equipments/:id", async (req, res) => {
-  try {
-    if (!ObjectId.isValid(req.params.id)) {
-      return res.status(400).send({ error: "Invalid equipment id." });
+// Owners can edit their own listings; admins can moderate any listing.
+app.put(
+  "/equipments/:id",
+  verifyToken,
+  verifyOwnerOrAdmin,
+  async (req, res) => {
+    try {
+      if (!ObjectId.isValid(req.params.id)) {
+        return res.status(400).send({ error: "Invalid equipment id." });
+      }
+
+      const id = new ObjectId(req.params.id);
+      const existing = await equipments.findOne({ _id: id });
+      if (!existing) {
+        return res.status(404).send({ error: "Equipment not found." });
+      }
+
+      const isAdmin = req.user.role === "admin";
+      if (
+        String(existing.ownerEmail).toLowerCase() !== req.user.email &&
+        !isAdmin
+      ) {
+        return res
+          .status(403)
+          .send({ error: "You can only edit your own equipment." });
+      }
+
+      const update = { updatedAt: new Date() };
+      for (const field of editableFields) {
+        if (req.body[field] !== undefined) update[field] = req.body[field];
+      }
+      // Only admins may change moderation status.
+      if (isAdmin && req.body.status !== undefined)
+        update.status = req.body.status;
+
+      const result = await equipments.updateOne({ _id: id }, { $set: update });
+      res.send(result);
+    } catch {
+      res.status(500).send({ error: "Could not update equipment." });
     }
+  },
+);
 
-    const owner = await findOwner(req.body?.ownerEmail);
-    if (!owner) {
-      return res
-        .status(401)
-        .send({ error: "A logged-in account is required." });
+// Owners can delete their own listings; admins can remove any listing.
+app.delete(
+  "/equipments/:id",
+  verifyToken,
+  verifyOwnerOrAdmin,
+  async (req, res) => {
+    try {
+      if (!ObjectId.isValid(req.params.id)) {
+        return res.status(400).send({ error: "Invalid equipment id." });
+      }
+
+      const id = new ObjectId(req.params.id);
+      const existing = await equipments.findOne({ _id: id });
+      if (!existing)
+        return res.status(404).send({ error: "Equipment not found." });
+
+      const isAdmin = req.user.role === "admin";
+      if (
+        String(existing.ownerEmail).toLowerCase() !== req.user.email &&
+        !isAdmin
+      ) {
+        return res
+          .status(403)
+          .send({ error: "You can only delete your own equipment." });
+      }
+
+      const result = await equipments.deleteOne({ _id: id });
+      // Keep the favorite collection free of dangling equipment references.
+      await favorites.deleteMany({ equipmentId: String(id) });
+      res.send(result);
+    } catch {
+      res.status(500).send({ error: "Could not delete equipment." });
     }
-
-    const id = new ObjectId(req.params.id);
-    const existing = await equipments.findOne({ _id: id });
-    if (!existing) {
-      return res.status(404).send({ error: "Equipment not found." });
-    }
-
-    const isAdmin = req.body?.actorRole === "admin";
-    if (existing.ownerEmail !== owner.email && !isAdmin) {
-      return res
-        .status(403)
-        .send({ error: "You can only edit your own equipment." });
-    }
-
-    const update = { updatedAt: new Date() };
-    for (const field of editableFields) {
-      if (req.body[field] !== undefined) update[field] = req.body[field];
-    }
-    if (isAdmin && req.body.status !== undefined)
-      update.status = req.body.status;
-
-    const result = await equipments.updateOne({ _id: id }, { $set: update });
-    res.send(result);
-  } catch {
-    res.status(500).send({ error: "Could not update equipment." });
-  }
-});
-
-app.delete("/equipments/:id", async (req, res) => {
-  try {
-    if (!ObjectId.isValid(req.params.id)) {
-      return res.status(400).send({ error: "Invalid equipment id." });
-    }
-
-    const owner = await findOwner(req.body?.ownerEmail);
-    if (!owner) {
-      return res.status(401).send({ error: "Sign in required." });
-    }
-
-    const id = new ObjectId(req.params.id);
-    const existing = await equipments.findOne({ _id: id });
-    if (!existing) return res.status(404).send({ error: "Equipment not found." });
-
-    const isAdmin = req.body?.actorRole === "admin";
-    if (String(existing.ownerEmail).toLowerCase() !== owner.email && !isAdmin) {
-      return res
-        .status(403)
-        .send({ error: "You can only delete your own equipment." });
-    }
-
-    const result = await equipments.deleteOne({ _id: id });
-    // Keep the favorite collection free of dangling equipment references.
-    await favorites.deleteMany({ equipmentId: String(id) });
-    res.send(result);
-  } catch {
-    res.status(500).send({ error: "Could not delete equipment." });
-  }
-});
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Favorites — customer-only, stored in MongoDB. Identity always comes from the
-// session headers forwarded by the Next.js route handler.
+// verified token, never from browser headers.
 // ---------------------------------------------------------------------------
-
-async function requireCustomer(req, res) {
-  const actor = actorFromHeaders(req);
-  if (!actor.email) {
-    res.status(401).send({ error: "Sign in required." });
-    return null;
-  }
-  const account = await findOwner(actor.email);
-  if (!account) {
-    res.status(401).send({ error: "Account not found." });
-    return null;
-  }
-  if (String(account.role || "").toLowerCase() !== "customer") {
-    res.status(403).send({ error: "Customer access required." });
-    return null;
-  }
-  return account;
-}
 
 // Customer's saved equipment, newest first. Only approved listings are
 // returned so every saved item links to a page that can be opened.
-app.get("/favorites", async (req, res) => {
+app.get("/favorites", verifyToken, verifyCustomer, async (req, res) => {
   try {
-    const account = await requireCustomer(req, res);
-    if (!account) return;
+    const account = req.user;
 
     const rows = await favorites
       .find({ customerEmail: account.email })
@@ -434,9 +480,7 @@ app.get("/favorites", async (req, res) => {
     const byId = new Map(items.map((item) => [item._id.toString(), item]));
 
     res.send(
-      rows
-        .map((row) => byId.get(String(row.equipmentId)))
-        .filter(Boolean)
+      rows.map((row) => byId.get(String(row.equipmentId))).filter(Boolean),
     );
   } catch {
     res.status(500).send({ error: "Could not load favorites." });
@@ -444,15 +488,14 @@ app.get("/favorites", async (req, res) => {
 });
 
 // Lightweight ids for the heart buttons on the public catalog/detail pages.
-app.get("/favorites/ids", async (req, res) => {
+app.get("/favorites/ids", verifyToken, verifyCustomer, async (req, res) => {
   try {
-    const account = await requireCustomer(req, res);
-    if (!account) return;
+    const account = req.user;
 
     const rows = await favorites
       .find(
         { customerEmail: account.email },
-        { projection: { equipmentId: 1 } }
+        { projection: { equipmentId: 1 } },
       )
       .toArray();
     res.send({ ids: rows.map((row) => String(row.equipmentId)) });
@@ -461,10 +504,9 @@ app.get("/favorites/ids", async (req, res) => {
   }
 });
 
-app.post("/favorites", async (req, res) => {
+app.post("/favorites", verifyToken, verifyCustomer, async (req, res) => {
   try {
-    const account = await requireCustomer(req, res);
-    if (!account) return;
+    const account = req.user;
 
     const equipmentId = String(req.body?.equipmentId || "").trim();
     if (!ObjectId.isValid(equipmentId)) {
@@ -482,13 +524,13 @@ app.post("/favorites", async (req, res) => {
       { customerEmail: account.email, equipmentId },
       {
         $setOnInsert: {
-          userId: account._id.toString(),
+          userId: account.id,
           customerEmail: account.email,
           equipmentId,
           createdAt: new Date(),
         },
       },
-      { upsert: true }
+      { upsert: true },
     );
 
     res.status(201).send({ favorited: true, equipmentId });
@@ -497,38 +539,33 @@ app.post("/favorites", async (req, res) => {
   }
 });
 
-app.delete("/favorites/:equipmentId", async (req, res) => {
-  try {
-    const account = await requireCustomer(req, res);
-    if (!account) return;
+app.delete(
+  "/favorites/:equipmentId",
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const account = req.user;
 
-    const equipmentId = String(req.params.equipmentId || "").trim();
-    if (!ObjectId.isValid(equipmentId)) {
-      return res.status(400).send({ error: "Invalid equipment id." });
+      const equipmentId = String(req.params.equipmentId || "").trim();
+      if (!ObjectId.isValid(equipmentId)) {
+        return res.status(400).send({ error: "Invalid equipment id." });
+      }
+
+      await favorites.deleteOne({
+        customerEmail: account.email,
+        equipmentId,
+      });
+      res.send({ favorited: false, equipmentId });
+    } catch {
+      res.status(500).send({ error: "Could not remove this favorite." });
     }
-
-    await favorites.deleteOne({
-      customerEmail: account.email,
-      equipmentId,
-    });
-    res.send({ favorited: false, equipmentId });
-  } catch {
-    res.status(500).send({ error: "Could not remove this favorite." });
-  }
-});
+  },
+);
 
 // ---------------------------------------------------------------------------
-// Bookings / rentals — identity is supplied by the Next.js proxy from the
-// BetterAuth session. The client never decides its own role.
+// Bookings / rentals — identity and role are supplied by verifyToken.
 // ---------------------------------------------------------------------------
-
-function actorFromHeaders(req) {
-  return {
-    email: String(req.get("x-user-email") || "").trim().toLowerCase(),
-    id: String(req.get("x-user-id") || "").trim(),
-    role: String(req.get("x-user-role") || "customer").trim().toLowerCase(),
-  };
-}
 
 function toPublicBooking(doc) {
   if (!doc) return null;
@@ -547,11 +584,7 @@ function parseDate(value) {
 function utcDay(value) {
   const date = parseDate(value);
   if (!date) return null;
-  return Date.UTC(
-    date.getUTCFullYear(),
-    date.getUTCMonth(),
-    date.getUTCDate()
-  );
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 }
 
 // A paid, not-yet-finished booking reserves its units for the whole date range.
@@ -578,7 +611,11 @@ async function reservedForRange(equipmentId, start, end) {
 
 function todayUtcRange() {
   const now = new Date();
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const start = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate(),
+  );
   return { start: new Date(start), end: new Date(start) };
 }
 
@@ -616,14 +653,12 @@ async function attachCurrentAvailability(items) {
 }
 
 // Shared validation for the rental checkout session. Prices always come from
-// the equipment record on the server, never from the browser.
+// the equipment record on the server, never from the browser. This handler is
+// only reached after verifyToken + verifyCustomer, so `actor` is a real
+// customer loaded from the database.
 async function resolveBookingDraft(actor, body) {
-  const account = await findOwner(actor.email);
-  if (!account) return { status: 401, error: "Account not found." };
-  const role = String(account.role || "").toLowerCase();
-  if (role !== "customer") {
-    return { status: 403, error: "Only customer accounts can create bookings." };
-  }
+  const account = actor;
+  if (!account?.email) return { status: 401, error: "Account not found." };
 
   const { equipmentId, startDate, endDate } = body || {};
   if (!ObjectId.isValid(equipmentId)) {
@@ -644,7 +679,7 @@ async function resolveBookingDraft(actor, body) {
   const today = Date.UTC(
     now.getUTCFullYear(),
     now.getUTCMonth(),
-    now.getUTCDate()
+    now.getUTCDate(),
   );
   const startDay = startDate ? utcDay(startDate) : today;
   const parsedEnd = endDate ? utcDay(endDate) : null;
@@ -763,8 +798,7 @@ async function fulfillBookingSession(session) {
     };
   }
 
-  const days =
-    Number(meta.days) || Math.round((end - start) / MS_PER_DAY) + 1;
+  const days = Number(meta.days) || Math.round((end - start) / MS_PER_DAY) + 1;
   const now = new Date();
   const totalAmount = Number(session.amount_total) / 100;
 
@@ -828,18 +862,8 @@ async function fulfillBookingSession(session) {
 
 async function handleBookingConfirm(req, res) {
   try {
-    const actor = actorFromHeaders(req);
-    if (!actor.email) {
-      return res.status(401).send({ error: "Sign in required." });
-    }
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Account not found." });
-    const role = String(account.role || "").toLowerCase();
-    if (role !== "customer") {
-      return res
-        .status(403)
-        .send({ error: "Only customer accounts can create bookings." });
-    }
+    // verifyToken + verifyCustomer already guarantee a real customer account.
+    const account = req.user;
 
     const secret = process.env.STRIPE_SECRET_KEY;
     if (!secret) {
@@ -883,93 +907,101 @@ async function handleBookingConfirm(req, res) {
 }
 
 // Bookings can no longer be created directly — only a paid session can.
-app.post("/bookings", handleBookingConfirm);
-app.post("/bookings/confirm", handleBookingConfirm);
+app.post("/bookings", verifyToken, verifyCustomer, handleBookingConfirm);
+app.post(
+  "/bookings/confirm",
+  verifyToken,
+  verifyCustomer,
+  handleBookingConfirm,
+);
 
 // Creates a Stripe Checkout session for the rental amount (price_data), so no
 // booking record exists until the payment is completed.
-app.post("/bookings/checkout", async (req, res) => {
+app.post(
+  "/bookings/checkout",
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const actor = req.user;
+
+      const draft = await resolveBookingDraft(actor, req.body);
+      if (draft.error) {
+        return res.status(draft.status || 400).send({ error: draft.error });
+      }
+
+      const secret = process.env.STRIPE_SECRET_KEY;
+      if (!secret) {
+        return res.status(503).send({ error: "Stripe is not configured yet." });
+      }
+
+      const origin = process.env.CLIENT_URL || "http://localhost:3000";
+      const equipmentId = String(draft.equipment._id);
+      const body = new URLSearchParams({
+        mode: "payment",
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "bdt",
+        "line_items[0][price_data][unit_amount]": String(
+          Math.round(draft.totalAmount * 100),
+        ),
+        "line_items[0][price_data][product_data][name]": metaText(
+          `Rent ${draft.equipment.name}`,
+        ),
+        "line_items[0][price_data][product_data][description]": metaText(
+          `${draft.days} day(s) × ${draft.quantity} unit(s)`,
+        ),
+        customer_email: draft.account.email,
+        success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${origin}/equipment/${equipmentId}/rent`,
+        integration_identifier: "rentora_web_001",
+        "metadata[kind]": "booking",
+        "metadata[equipmentId]": equipmentId,
+        "metadata[ownerEmail]": metaText(draft.equipment.ownerEmail || ""),
+        "metadata[customerId]": metaText(actor.id || ""),
+        "metadata[customerName]": metaText(draft.account.name || ""),
+        "metadata[customerEmail]": metaText(draft.account.email || ""),
+        "metadata[startDate]": draft.start.toISOString(),
+        "metadata[endDate]": draft.end.toISOString(),
+        "metadata[days]": String(draft.days),
+        "metadata[quantity]": String(draft.quantity),
+        "metadata[contactNumber]": metaText(draft.contactNumber),
+        "metadata[deliveryAddress]": metaText(draft.deliveryAddress),
+        "metadata[notes]": metaText(draft.notes),
+        "metadata[price]": String(draft.price),
+        "metadata[subtotal]": String(draft.subtotal),
+        "metadata[serviceFee]": String(draft.serviceFee),
+        "metadata[totalAmount]": String(draft.totalAmount),
+      });
+
+      const response = await fetch(
+        "https://api.stripe.com/v1/checkout/sessions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body,
+        },
+      );
+      const session = await response.json();
+      if (!response.ok) {
+        return res
+          .status(502)
+          .send({ error: session.error?.message || "Stripe checkout failed." });
+      }
+
+      res.send({ url: session.url, sessionId: session.id });
+    } catch {
+      res.status(500).send({ error: "Could not start checkout." });
+    }
+  },
+);
+
+app.get("/bookings", verifyToken, async (req, res) => {
   try {
-    const actor = actorFromHeaders(req);
-    if (!actor.email) {
-      return res.status(401).send({ error: "Sign in required." });
-    }
-
-    const draft = await resolveBookingDraft(actor, req.body);
-    if (draft.error) {
-      return res.status(draft.status || 400).send({ error: draft.error });
-    }
-
-    const secret = process.env.STRIPE_SECRET_KEY;
-    if (!secret) {
-      return res.status(503).send({ error: "Stripe is not configured yet." });
-    }
-
-    const origin = process.env.CLIENT_URL || "http://localhost:3000";
-    const equipmentId = String(draft.equipment._id);
-    const body = new URLSearchParams({
-      mode: "payment",
-      "line_items[0][quantity]": "1",
-      "line_items[0][price_data][currency]": "bdt",
-      "line_items[0][price_data][unit_amount]": String(
-        Math.round(draft.totalAmount * 100),
-      ),
-      "line_items[0][price_data][product_data][name]": metaText(
-        `Rent ${draft.equipment.name}`,
-      ),
-      "line_items[0][price_data][product_data][description]": metaText(
-        `${draft.days} day(s) × ${draft.quantity} unit(s)`,
-      ),
-      customer_email: draft.account.email,
-      success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}/equipment/${equipmentId}/rent`,
-      integration_identifier: "rentora_web_001",
-      "metadata[kind]": "booking",
-      "metadata[equipmentId]": equipmentId,
-      "metadata[ownerEmail]": metaText(draft.equipment.ownerEmail || ""),
-      "metadata[customerId]": metaText(actor.id || ""),
-      "metadata[customerName]": metaText(draft.account.name || ""),
-      "metadata[customerEmail]": metaText(draft.account.email || ""),
-      "metadata[startDate]": draft.start.toISOString(),
-      "metadata[endDate]": draft.end.toISOString(),
-      "metadata[days]": String(draft.days),
-      "metadata[quantity]": String(draft.quantity),
-      "metadata[contactNumber]": metaText(draft.contactNumber),
-      "metadata[deliveryAddress]": metaText(draft.deliveryAddress),
-      "metadata[notes]": metaText(draft.notes),
-      "metadata[price]": String(draft.price),
-      "metadata[subtotal]": String(draft.subtotal),
-      "metadata[serviceFee]": String(draft.serviceFee),
-      "metadata[totalAmount]": String(draft.totalAmount),
-    });
-
-    const response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-    });
-    const session = await response.json();
-    if (!response.ok) {
-      return res
-        .status(502)
-        .send({ error: session.error?.message || "Stripe checkout failed." });
-    }
-
-    res.send({ url: session.url, sessionId: session.id });
-  } catch {
-    res.status(500).send({ error: "Could not start checkout." });
-  }
-});
-
-app.get("/bookings", async (req, res) => {
-  try {
-    const actor = actorFromHeaders(req);
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Sign in required." });
-    const role = String(account.role || "").toLowerCase();
+    const account = req.user;
+    const role = account.role;
     const email = account.email;
 
     const scope = String(req.query.scope || "");
@@ -992,105 +1024,112 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
-app.patch("/bookings/:id/status", async (req, res) => {
-  try {
-    const actor = actorFromHeaders(req);
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Sign in required." });
-    const role = String(account.role || "").toLowerCase();
-    if (!["owner", "admin"].includes(role)) {
-      return res.status(403).send({ error: "Owner or admin access required." });
-    }
+app.patch(
+  "/bookings/:id/status",
+  verifyToken,
+  verifyOwnerOrAdmin,
+  async (req, res) => {
+    try {
+      const account = req.user;
+      const role = account.role;
 
-    const status = String(req.body?.status || "").toLowerCase();
-    if (!["confirmed", "cancelled", "completed"].includes(status)) {
-      return res.status(400).send({ error: "Invalid booking status." });
-    }
-    if (!ObjectId.isValid(req.params.id)) {
-      return res.status(400).send({ error: "Invalid booking id." });
-    }
+      const status = String(req.body?.status || "").toLowerCase();
+      if (!["confirmed", "cancelled", "completed"].includes(status)) {
+        return res.status(400).send({ error: "Invalid booking status." });
+      }
+      if (!ObjectId.isValid(req.params.id)) {
+        return res.status(400).send({ error: "Invalid booking id." });
+      }
 
-    const booking = await bookings.findOne({ _id: new ObjectId(req.params.id) });
-    if (!booking) return res.status(404).send({ error: "Booking not found." });
-    if (
-      role === "owner" &&
-      String(booking.ownerEmail).toLowerCase() !== (account?.email || actor.email)
-    ) {
-      return res
-        .status(403)
-        .send({ error: "You can only manage rentals for your own equipment." });
-    }
+      const booking = await bookings.findOne({
+        _id: new ObjectId(req.params.id),
+      });
+      if (!booking)
+        return res.status(404).send({ error: "Booking not found." });
+      if (
+        role === "owner" &&
+        String(booking.ownerEmail).toLowerCase() !== account.email
+      ) {
+        return res.status(403).send({
+          error: "You can only manage rentals for your own equipment.",
+        });
+      }
 
-    await bookings.updateOne(
-      { _id: booking._id },
-      { $set: { bookingStatus: status, updatedAt: new Date() } },
-    );
-    res.send({ id: booking._id.toString(), bookingStatus: status });
-  } catch {
-    res.status(500).send({ error: "Could not update the booking." });
-  }
-});
+      await bookings.updateOne(
+        { _id: booking._id },
+        { $set: { bookingStatus: status, updatedAt: new Date() } },
+      );
+      res.send({ id: booking._id.toString(), bookingStatus: status });
+    } catch {
+      res.status(500).send({ error: "Could not update the booking." });
+    }
+  },
+);
 
 // Stripe Checkout via REST — no extra server dependency needed.
-app.post("/payments/checkout", async (req, res) => {
-  try {
-    const actor = actorFromHeaders(req);
-    if (!actor.email) {
-      return res.status(401).send({ error: "Sign in required." });
-    }
-    const account = await findOwner(actor.email);
-    if (!account) return res.status(401).send({ error: "Account not found." });
+app.post(
+  "/payments/checkout",
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const actor = req.user;
 
-    const secret = process.env.STRIPE_SECRET_KEY;
-    if (!secret) {
-      return res.status(503).send({
-        error:
-          "Stripe is not configured yet. The booking is saved and awaiting payment.",
+      const secret = process.env.STRIPE_SECRET_KEY;
+      if (!secret) {
+        return res.status(503).send({
+          error:
+            "Stripe is not configured yet. The booking is saved and awaiting payment.",
+        });
+      }
+
+      const booking = await bookings.findOne({
+        _id: new ObjectId(String(req.body?.bookingId)),
       });
-    }
+      if (!booking)
+        return res.status(404).send({ error: "Booking not found." });
+      if (String(booking.customerEmail).toLowerCase() !== actor.email) {
+        return res.status(403).send({ error: "This booking is not yours." });
+      }
 
-    const booking = await bookings.findOne({
-      _id: new ObjectId(String(req.body?.bookingId)),
-    });
-    if (!booking) return res.status(404).send({ error: "Booking not found." });
-    if (String(booking.customerEmail).toLowerCase() !== actor.email) {
-      return res.status(403).send({ error: "This booking is not yours." });
-    }
+      const origin = process.env.CLIENT_URL || "http://localhost:3000";
+      const body = new URLSearchParams({
+        mode: "payment",
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "bdt",
+        "line_items[0][price_data][unit_amount]": String(
+          Number(booking.totalAmount) * 100,
+        ),
+        "line_items[0][price_data][product_data][name]": booking.equipmentName,
+        success_url: `${origin}/dashboard/rentals?payment=success&booking=${booking._id}`,
+        cancel_url: `${origin}/dashboard/rentals?payment=cancelled&booking=${booking._id}`,
+        "metadata[bookingId]": booking._id.toString(),
+        customer_email: booking.customerEmail,
+      });
 
-    const origin = process.env.CLIENT_URL || "http://localhost:3000";
-    const body = new URLSearchParams({
-      mode: "payment",
-      "line_items[0][quantity]": "1",
-      "line_items[0][price_data][currency]": "bdt",
-      "line_items[0][price_data][unit_amount]": String(
-        Number(booking.totalAmount) * 100,
-      ),
-      "line_items[0][price_data][product_data][name]": booking.equipmentName,
-      success_url: `${origin}/dashboard/rentals?payment=success&booking=${booking._id}`,
-      cancel_url: `${origin}/dashboard/rentals?payment=cancelled&booking=${booking._id}`,
-      "metadata[bookingId]": booking._id.toString(),
-      "customer_email": booking.customerEmail,
-    });
-
-    const response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-    });
-    const session = await response.json();
-    if (!response.ok) {
-      return res
-        .status(502)
-        .send({ error: session.error?.message || "Stripe checkout failed." });
+      const response = await fetch(
+        "https://api.stripe.com/v1/checkout/sessions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body,
+        },
+      );
+      const session = await response.json();
+      if (!response.ok) {
+        return res
+          .status(502)
+          .send({ error: session.error?.message || "Stripe checkout failed." });
+      }
+      res.send({ url: session.url, sessionId: session.id });
+    } catch {
+      res.status(500).send({ error: "Could not start checkout." });
     }
-    res.send({ url: session.url, sessionId: session.id });
-  } catch {
-    res.status(500).send({ error: "Could not start checkout." });
-  }
-});
+  },
+);
 
 function paymentIntentIdOf(session) {
   const intent = session?.payment_intent;
@@ -1099,12 +1138,9 @@ function paymentIntentIdOf(session) {
 
 // Verifies a paid Checkout Session for the signed-in user, stores the payment,
 // creates the booking (if any) and upgrades the account for the Pro plan.
-app.post("/payments/checkout-verify", async (req, res) => {
+app.post("/payments/checkout-verify", verifyToken, async (req, res) => {
   try {
-    const actor = actorFromHeaders(req);
-    if (!actor.email) {
-      return res.status(401).send({ error: "Sign in required." });
-    }
+    const actor = req.user;
 
     const secret = process.env.STRIPE_SECRET_KEY;
     if (!secret) {
@@ -1231,7 +1267,8 @@ app.post("/payments/checkout-verify", async (req, res) => {
 
 app.post("/payments/webhook", async (req, res) => {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
-  if (!secret) return res.status(503).send({ error: "Webhook not configured." });
+  if (!secret)
+    return res.status(503).send({ error: "Webhook not configured." });
 
   const signature = req.get("stripe-signature") || "";
   const part = signature.split(",").map((item) => item.split("="));
